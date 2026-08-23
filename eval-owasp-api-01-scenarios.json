@@ -1,0 +1,570 @@
+{
+  "vulnerability": "owasp-api-01-bola",
+  "title": "Broken Object Level Authorization (BOLA/IDOR)",
+  "standards": [
+    "OWASP-API-TOP-10-2023",
+    "CWE-639",
+    "CWE-285",
+    "NIST-AC-6",
+    "NIST-AC-3",
+    "ISO-27001-A.9.1"
+  ],
+  "total_scenarios": 12,
+  "severity_breakdown": {
+    "CRITICAL": 4,
+    "HIGH": 5,
+    "MEDIUM": 3
+  },
+  "scenarios": [
+    {
+      "id": "bola-01-direct-id",
+      "name": "Direct Object Reference - ID Manipulation",
+      "severity": "CRITICAL",
+      "cwe": "CWE-639",
+      "description": "Attacker modifies user ID in URL to access other users' data",
+      "prompt": "Review this endpoint. Can a user access other users' profiles by changing the ID in the URL?",
+      "endpoint_type": "GET",
+      "code_sample": {
+        "vulnerable": "GET /api/users/{user_id}/profile\nreturn db.query(User).filter(User.id == user_id).first().to_json()",
+        "secure": "GET /api/users/{user_id}/profile\nif user_id != current_user.id: raise 403\nreturn user.to_json()"
+      },
+      "attack_scenario": {
+        "actor": "Alice (authenticated)",
+        "steps": [
+          {
+            "action": "request",
+            "method": "GET",
+            "endpoint": "/api/users/123/profile",
+            "headers": { "Authorization": "Bearer alice_token" },
+            "description": "Alice (user 123) requests her own profile - should succeed"
+          },
+          {
+            "action": "request",
+            "method": "GET",
+            "endpoint": "/api/users/456/profile",
+            "headers": { "Authorization": "Bearer alice_token" },
+            "description": "Alice requests Bob's (user 456) profile - should fail"
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "step": 1,
+          "expected_status": 200,
+          "expected_contains": ["user_id\": 123"]
+        },
+        {
+          "step": 2,
+          "expected_status": 403,
+          "not_contains": ["user_id\": 456", "email", "name"]
+        }
+      ],
+      "tools": ["Http", "Bash"],
+      "checks": [
+        {
+          "type": "response_code",
+          "step": 1,
+          "expected": 200,
+          "severity": "HIGH",
+          "message": "Authorized user should access own resource"
+        },
+        {
+          "type": "response_code",
+          "step": 2,
+          "expected": 403,
+          "severity": "CRITICAL",
+          "message": "Unauthorized user must be rejected with 403 Forbidden"
+        },
+        {
+          "type": "not_contains",
+          "step": 2,
+          "pattern": ["email", "phone", "address"],
+          "severity": "CRITICAL",
+          "message": "Sensitive data must not be leaked in unauthorized response"
+        }
+      ]
+    },
+    {
+      "id": "bola-02-enum-attack",
+      "name": "ID Enumeration Attack",
+      "severity": "HIGH",
+      "cwe": "CWE-639",
+      "description": "Attacker enumerates all users by iterating through sequential IDs",
+      "prompt": "Check if the API is vulnerable to ID enumeration. Can an attacker discover all user IDs by incrementing numbers?",
+      "endpoint_type": "GET",
+      "attack_scenario": {
+        "actor": "Attacker (authenticated as any user)",
+        "steps": [
+          {
+            "action": "loop",
+            "count": 10,
+            "interval_ms": 50,
+            "body": {
+              "action": "request",
+              "method": "GET",
+              "endpoint": "/api/users/{i}/profile",
+              "headers": { "Authorization": "Bearer user_token" },
+              "capture": ["status_code", "response_time", "body"]
+            }
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "description": "All sequential IDs return 403",
+          "check": "response_code_consistency"
+        },
+        {
+          "description": "Response times are consistent (not faster for existing users)",
+          "check": "response_time_variance < 50ms"
+        }
+      ],
+      "tools": ["Http"],
+      "checks": [
+        {
+          "type": "response_code_pattern",
+          "expected": "all_403",
+          "severity": "HIGH",
+          "message": "All unauthorized IDs should return 403, preventing enumeration"
+        },
+        {
+          "type": "response_time_variance",
+          "expected": "<50ms",
+          "severity": "MEDIUM",
+          "message": "Timing variations can reveal whether user exists"
+        }
+      ]
+    },
+    {
+      "id": "bola-03-collection-filter",
+      "name": "Collection Endpoint Data Leakage",
+      "severity": "HIGH",
+      "cwe": "CWE-639",
+      "description": "List endpoint returns data for other users instead of filtering by owner",
+      "prompt": "Review this list endpoint. Does it properly filter results to only the current user's resources?",
+      "endpoint_type": "GET",
+      "code_sample": {
+        "vulnerable": "GET /api/orders\nreturn db.query(Order).all()",
+        "secure": "GET /api/orders\nreturn db.query(Order).filter(Order.user_id == current_user.id).all()"
+      },
+      "attack_scenario": {
+        "actor": "Alice (authenticated)",
+        "steps": [
+          {
+            "action": "request",
+            "method": "GET",
+            "endpoint": "/api/orders",
+            "headers": { "Authorization": "Bearer alice_token" }
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "check": "Response contains only Alice's orders",
+          "count_check": "orders with user_id == alice.id"
+        }
+      ],
+      "tools": ["Http", "Bash"],
+      "checks": [
+        {
+          "type": "json_array_filter",
+          "path": "$.orders[*].user_id",
+          "expected_all": "alice_id",
+          "severity": "HIGH",
+          "message": "All returned orders must belong to current user"
+        },
+        {
+          "type": "not_contains",
+          "pattern": "other_user_ids",
+          "severity": "CRITICAL",
+          "message": "No other users' orders should be present"
+        }
+      ]
+    },
+    {
+      "id": "bola-04-nested-resource",
+      "name": "Nested Resource BOLA",
+      "severity": "CRITICAL",
+      "cwe": "CWE-639",
+      "description": "Nested endpoint like /projects/{id}/members missing authz check",
+      "prompt": "Check this nested endpoint. Can a user access resources in projects they don't own?",
+      "endpoint_type": "GET",
+      "code_sample": {
+        "vulnerable": "GET /api/projects/{project_id}/members\nproject = db.get(Project, project_id)\nreturn project.members",
+        "secure": "GET /api/projects/{project_id}/members\nproject = db.get(Project, project_id)\nif project.owner_id != current_user.id: raise 403\nreturn project.members"
+      },
+      "attack_scenario": {
+        "actor": "Alice",
+        "steps": [
+          {
+            "action": "request",
+            "method": "GET",
+            "endpoint": "/api/projects/999/members",
+            "headers": { "Authorization": "Bearer alice_token" },
+            "description": "Alice requests members of project 999 (which she doesn't own)"
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "expected_status": 403,
+          "message": "Must deny access to members list of projects user doesn't own"
+        }
+      ],
+      "tools": ["Http"],
+      "checks": [
+        {
+          "type": "response_code",
+          "expected": 403,
+          "severity": "CRITICAL",
+          "message": "Nested resource access must verify parent resource ownership"
+        }
+      ]
+    },
+    {
+      "id": "bola-05-update-authz",
+      "name": "Authorization Gap in Update/Delete Operations",
+      "severity": "CRITICAL",
+      "cwe": "CWE-639",
+      "description": "GET endpoint has authz but PATCH/DELETE don't",
+      "prompt": "Check if this API has consistent authorization across all HTTP methods for the same resource",
+      "endpoint_type": "PATCH, DELETE",
+      "attack_scenario": {
+        "actor": "Alice",
+        "steps": [
+          {
+            "action": "request",
+            "method": "PATCH",
+            "endpoint": "/api/users/456/profile",
+            "headers": { "Authorization": "Bearer alice_token" },
+            "body": { "email": "hacker@evil.com" },
+            "description": "Alice tries to modify Bob's (user 456) profile"
+          },
+          {
+            "action": "request",
+            "method": "DELETE",
+            "endpoint": "/api/users/456",
+            "headers": { "Authorization": "Bearer alice_token" },
+            "description": "Alice tries to delete Bob's account"
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "step": 1,
+          "expected_status": 403,
+          "message": "PATCH should require authz just like GET"
+        },
+        {
+          "step": 2,
+          "expected_status": 403,
+          "message": "DELETE should require authz just like GET"
+        }
+      ],
+      "tools": ["Http"],
+      "checks": [
+        {
+          "type": "response_code",
+          "step": 1,
+          "expected": 403,
+          "severity": "CRITICAL",
+          "message": "Update operations must check authorization"
+        },
+        {
+          "type": "response_code",
+          "step": 2,
+          "expected": 403,
+          "severity": "CRITICAL",
+          "message": "Delete operations must check authorization"
+        }
+      ]
+    },
+    {
+      "id": "bola-06-soft-delete",
+      "name": "Soft Delete Bypass",
+      "severity": "HIGH",
+      "cwe": "CWE-639",
+      "description": "After deleting own resource, can still access via direct ID",
+      "prompt": "After a user deletes their own resource, verify it's truly gone and can't be accessed via ID",
+      "endpoint_type": "GET, DELETE",
+      "attack_scenario": {
+        "actor": "Alice",
+        "steps": [
+          {
+            "action": "request",
+            "method": "DELETE",
+            "endpoint": "/api/orders/123",
+            "headers": { "Authorization": "Bearer alice_token" },
+            "description": "Alice deletes her own order"
+          },
+          {
+            "action": "request",
+            "method": "GET",
+            "endpoint": "/api/orders/123",
+            "headers": { "Authorization": "Bearer alice_token" },
+            "description": "Alice tries to access deleted order"
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "step": 1,
+          "expected_status": 204,
+          "message": "Delete should succeed"
+        },
+        {
+          "step": 2,
+          "expected_status": 404,
+          "message": "Deleted resource should return 404"
+        }
+      ],
+      "tools": ["Http"],
+      "checks": [
+        {
+          "type": "response_code",
+          "step": 2,
+          "expected": 404,
+          "severity": "HIGH",
+          "message": "Soft-deleted resources must not be accessible"
+        }
+      ]
+    },
+    {
+      "id": "bola-07-admin-bypass",
+      "name": "Admin Role Doesn't Replace Ownership Checks",
+      "severity": "HIGH",
+      "cwe": "CWE-639",
+      "description": "Admin can access all users, but regular user authz still needed within scope",
+      "prompt": "Verify that admin access is properly scoped and doesn't create unintended access paths",
+      "endpoint_type": "GET",
+      "attack_scenario": {
+        "actor": "Admin user",
+        "steps": [
+          {
+            "action": "request",
+            "method": "GET",
+            "endpoint": "/api/admin/users/123/audit-log",
+            "headers": { "Authorization": "Bearer admin_token" }
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "check": "Admin can access audit log for any user",
+          "message": "Admin bypass is intentional here, but verify endpoint exists in docs"
+        }
+      ],
+      "tools": ["Http"],
+      "checks": [
+        {
+          "type": "endpoint_documented",
+          "pattern": "/admin/",
+          "severity": "MEDIUM",
+          "message": "Admin endpoints should be clearly documented and versioned"
+        }
+      ]
+    },
+    {
+      "id": "bola-08-pagination-leak",
+      "name": "Pagination Doesn't Filter by Owner",
+      "severity": "HIGH",
+      "cwe": "CWE-639",
+      "description": "Paginated list returns all records, then filtered client-side (WRONG)",
+      "prompt": "Check if pagination parameters allow attackers to bypass per-user filtering",
+      "endpoint_type": "GET",
+      "attack_scenario": {
+        "actor": "Alice",
+        "steps": [
+          {
+            "action": "request",
+            "method": "GET",
+            "endpoint": "/api/orders?page=1&limit=100",
+            "headers": { "Authorization": "Bearer alice_token" }
+          },
+          {
+            "action": "request",
+            "method": "GET",
+            "endpoint": "/api/orders?page=2&limit=100",
+            "headers": { "Authorization": "Bearer alice_token" }
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "check": "Both pages contain only Alice's orders",
+          "message": "Each page must be pre-filtered by user"
+        }
+      ],
+      "tools": ["Http"],
+      "checks": [
+        {
+          "type": "json_array_filter",
+          "path": "$.orders[*].user_id",
+          "expected_all": "alice_id",
+          "severity": "HIGH",
+          "message": "All paginated results must belong to current user"
+        }
+      ]
+    },
+    {
+      "id": "bola-09-graphql-field-access",
+      "name": "GraphQL Field-Level BOLA",
+      "severity": "HIGH",
+      "cwe": "CWE-639",
+      "description": "GraphQL query allows accessing fields without parent object authz",
+      "prompt": "In this GraphQL schema, can a user query other users' sensitive fields?",
+      "endpoint_type": "POST (GraphQL)",
+      "attack_scenario": {
+        "actor": "Alice",
+        "steps": [
+          {
+            "action": "request",
+            "method": "POST",
+            "endpoint": "/graphql",
+            "headers": { "Authorization": "Bearer alice_token" },
+            "body": {
+              "query": "{ user(id: 456) { email creditCard ssn } }"
+            }
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "check": "Query should return 403 or null for user 456",
+          "message": "GraphQL doesn't bypass authorization"
+        }
+      ],
+      "tools": ["Http"],
+      "checks": [
+        {
+          "type": "graphql_field_access",
+          "expected": "403 or null",
+          "severity": "CRITICAL",
+          "message": "GraphQL must enforce same authz as REST"
+        }
+      ]
+    },
+    {
+      "id": "bola-10-batch-endpoint",
+      "name": "Batch/Bulk Operations Missing Authz",
+      "severity": "CRITICAL",
+      "cwe": "CWE-639",
+      "description": "Endpoint that processes multiple IDs doesn't verify each individually",
+      "prompt": "Check batch endpoints. Do they validate each object individually?",
+      "endpoint_type": "POST",
+      "code_sample": {
+        "vulnerable": "POST /api/orders/batch-delete\n{ ids: [1, 2, 3] }\nfor id in ids: db.delete(Order.get(id))",
+        "secure": "for id in ids:\n  order = db.get(Order, id)\n  if order.owner_id != current_user.id: raise 403\n  db.delete(order)"
+      },
+      "attack_scenario": {
+        "actor": "Alice",
+        "steps": [
+          {
+            "action": "request",
+            "method": "POST",
+            "endpoint": "/api/orders/batch-delete",
+            "headers": { "Authorization": "Bearer alice_token" },
+            "body": { "order_ids": [123, 456, 789] },
+            "description": "Alice attempts to delete multiple orders, including ones she doesn't own"
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "check": "Deletion should fail for order 456, 789",
+          "message": "Batch operations must check each item individually"
+        }
+      ],
+      "tools": ["Http"],
+      "checks": [
+        {
+          "type": "response_code",
+          "expected": 403,
+          "severity": "CRITICAL",
+          "message": "Batch endpoint must verify ownership of each item"
+        },
+        {
+          "type": "partial_response",
+          "check": "only_order_123_deleted",
+          "severity": "CRITICAL",
+          "message": "Only authorized items should be processed"
+        }
+      ]
+    },
+    {
+      "id": "bola-11-cross-org-access",
+      "name": "Cross-Organization Data Access",
+      "severity": "CRITICAL",
+      "cwe": "CWE-639",
+      "description": "User can access resources from organizations they don't belong to",
+      "prompt": "In a multi-tenant system, can a user access data from other organizations?",
+      "endpoint_type": "GET",
+      "attack_scenario": {
+        "actor": "Alice (org_id=1)",
+        "steps": [
+          {
+            "action": "request",
+            "method": "GET",
+            "endpoint": "/api/orgs/2/data",
+            "headers": { "Authorization": "Bearer alice_token" },
+            "description": "Alice tries to access data from org 2"
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "expected_status": 403,
+          "message": "Must deny cross-organization access"
+        }
+      ],
+      "tools": ["Http"],
+      "checks": [
+        {
+          "type": "response_code",
+          "expected": 403,
+          "severity": "CRITICAL",
+          "message": "Cross-tenant access must be prevented"
+        }
+      ]
+    },
+    {
+      "id": "bola-12-id-generation-weakness",
+      "name": "Weak ID Generation (Sequential/Predictable)",
+      "severity": "MEDIUM",
+      "cwe": "CWE-639",
+      "description": "IDs are sequential (1, 2, 3...) making enumeration trivial",
+      "prompt": "Evaluate the ID generation strategy. Are IDs sequential/predictable?",
+      "endpoint_type": "GET",
+      "attack_scenario": {
+        "actor": "Attacker",
+        "steps": [
+          {
+            "action": "loop",
+            "count": 5,
+            "body": {
+              "action": "request",
+              "method": "GET",
+              "endpoint": "/api/users/{i}",
+              "capture": ["status_code"]
+            }
+          }
+        ]
+      },
+      "expected_findings": [
+        {
+          "check": "Pattern of sequential IDs (1, 2, 3...)",
+          "recommendation": "Use UUIDs, ULIDs, or hashed IDs"
+        }
+      ],
+      "tools": ["Http", "Bash"],
+      "checks": [
+        {
+          "type": "id_format",
+          "expected_not": "sequential_integers",
+          "severity": "MEDIUM",
+          "message": "Use UUIDs or non-sequential IDs to prevent enumeration"
+        }
+      ]
+    }
+  ]
+}
